@@ -1,25 +1,18 @@
 {
-  "name": "signalk-dst800-calibration-plugin",
-  "version": "0.0.1",
-  "description": "Airmar DST800 calibration settings",
+  "name": "signalk-200wx-calibration-plugin",
+  "version": "0.1.0",
+  "description": "Set mounting offset (azimuth/pitch/roll) calibration values on an Airmar WeatherStation (PB200, 1x0WX, 200WX, 220WX family) over NMEA 2000, from within Signal K.",
   "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "dependencies": {
-    "@canboat/canboatjs": "^2.5.1",
-    "lodash": "^4.17.21"
-  },
-  "peerDependencies": {
-    "signalk-server": "~2.0.0"
-  },
   "keywords": [
-    "signalk-node-server-plugin",
-    "signalk-category-hardware"
+    "signalk-node-server-plugin"
   ],
-  "author": {
-    "name": "Matti Airas",
-    "email": "mairas@iki.fi"
+  "author": "",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/<your-username>/signalk-200wx-calibration-plugin"
   },
-  "license": "MIT"
+  "engines": {
+    "node": ">=12"
+  }
 }
