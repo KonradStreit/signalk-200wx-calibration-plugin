@@ -1,15 +1,30 @@
 "use strict"
 
-const _ = require('lodash')
-
-const pgnToActisenseSerialFormat = require("@canboat/canboatjs").pgnToActisenseSerialFormat;
-
+// Forked from mairas/signalk-dst800-calibration-plugin, adapted to set
+// Airmar WeatherStation (PB200 / 1x0WX / 200WX / 220WX family) mounting
+// offsets over NMEA 2000, via PGN 126720 Proprietary ID 32
+// ("Attitude Offsets"), sent as a Command Group Function (PGN 126208).
+//
+// Reference: Airmar PB200 WeatherStation User Manual, PGN 126720-32
+// "Proprietary: Attitude Offsets" (the PB200/1x0WX/200WX family share the
+// same NMEA 2000 command protocol).
+//
+//   Field 1: Manufacturer Code   = 135 (Airmar)
+//   Field 2: Reserved bits       (not set explicitly)
+//   Field 3: Industry Group      = 4 (Marine Industry)
+//   Field 4: Proprietary ID      = 32 (0x20, Attitude Offsets)
+//   Field 5: Azimuth offset      int16, resolution 0.0001 rad, range -pi..+pi
+//   Field 6: Pitch offset        int16, resolution 0.0001 rad, range -pi/4..+pi/4
+//   Field 7: Roll offset         int16, resolution 0.0001 rad (assumed by
+//                                 pattern with field 6 - verify against the
+//                                 acknowledge/read-back response on your unit
+//                                 before relying on it)
 
 function paddb(n, p, c) {
-  // supports negative integers up to 32 bits, breaks after that
+  // supports negative integers up to 32 bits via two's complement wraparound
   const pad_char = typeof c !== 'undefined' ? c : '0';
   const pad = new Array(1 + p).join(pad_char);
-  return (pad + (Math.round(n)>>>0).toString(16)).slice(-pad.length);
+  return (pad + (Math.round(n) >>> 0).toString(16)).slice(-pad.length);
 }
 
 function uint16le(n) {
@@ -17,551 +32,187 @@ function uint16le(n) {
   return pad.slice(2, 4) + "," + pad.slice(0, 2)
 }
 
-function uint32le(n) {
-  const pad = paddb(n, 8)
-  return [[6,8],[4,6],[2,4],[0,2]]
-    .map((arr) => pad.slice(arr[0], arr[1]))
-    .join(",")
+const OFFSET_RESOLUTION_RAD = 0.0001
+
+function degToOffsetUnits(deg) {
+  const rad = (deg * Math.PI) / 180
+  return Math.round(rad / OFFSET_RESOLUTION_RAD)
 }
 
-function getFreqSTWTuples(input) {
-  return input.map((row) => [row["Input frequency"], row["Output speed"]])
+function offsetUnitsToDeg(units) {
+  const rad = units * OFFSET_RESOLUTION_RAD
+  return (rad * 180) / Math.PI
 }
-
-function freqSTWTuplesAsString(input) {
-  return (input.map((row) => `${ row[0] } ${ row[1] }`)).join("\n")
-}
-
-function parseSTWCalibrationString(string) {
-  const values = string.trim().split("\n").map((row) => {
-    const words = row.trim().split(/\s+/)
-    if (words.length != 2) {
-      throw ("Must have exactly two values on a row: " + row)
-    }
-    return words.map((s) => parseFloat(s))
-  })
-  return values
-}
-
 
 module.exports = function (app) {
   let plugin = {};
   let n2kCallback = undefined
-
   let config = undefined
 
-  let depth_response = ""
-  let calibrate_depth_response = ""
-  let calibrate_speed_response = ""
-  let calibrate_temperature_response = ""
+  plugin.id = 'signalk-200wx-calibration-plugin';
+  plugin.name = 'Airmar 200WX / WeatherStation calibration settings';
+  plugin.description =
+    'Set mounting offset (azimuth/pitch/roll) calibration values on an ' +
+    'Airmar WeatherStation (PB200, 1x0WX, 200WX, 220WX family) over NMEA 2000.';
 
+  // ---- PGN 126720-32 Proprietary: Attitude Offsets ----
 
-  plugin.id = 'signalk-dst800-calibration-plugin';
-  plugin.name = 'Airmar DST800 calibration settings';
-  plugin.description = 'Set a DST800 triducer in-device calibration values';
-
-  function setDepthOffset(dst, offset) {
-    let cmd_msg = {
-      pgn: 126208,
-      dst: dst,
-      prio: 3,
-      fields: {
-        "Function Code": "Command",
-        "PGN": 128267,
-        "Priority": 8,
-        //"Reserved": 8,
-        "# of Parameters": 1,
-        "list": [
-          {
-            "Parameter": 3,
-            "Value": offset
-          }
-        ]
-      }
-    }
-    const rawMsg = pgnToActisenseSerialFormat(cmd_msg);
-    app.debug('Changing depth offset to', offset)
-    app.debug(`raw message: ${rawMsg}`);
-    app.emit('nmea2000JsonOut', cmd_msg)
-  }
-
-  function setDST800AccessLevel(dst) {
-    // only supports setting access level to 1
+  function requestAttitudeOffsets(dst) {
     const pgn = 126208
     const prio = 3
     const now = (new Date()).toISOString()
+    const msg = `${now},${prio},${pgn},00,${dst},00`
+      + ",00"           // Function Code: Request
+      + ",00,ef,01"     // Requested PGN: 126720 (0x1EF00, little-endian 3 bytes)
+      + ",ff,ff,ff,ff"  // Transmission interval: no change
+      + ",ff,ff"        // Transmission interval offset: no change
+      + ",03"           // Number of parameter pairs
+      + ",01,87,00"     // Parameter 1: Manufacturer Code = 135 (Airmar)
+      + ",03,04"        // Parameter 3: Industry Code = 4 (Marine Industry)
+      + ",04,20"        // Parameter 4: Proprietary ID = 32 (0x20, Attitude Offsets)
 
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",01"  // Command
-      + ",07,ff,00" // Commanded PGN: 65287 - Proprietary: Access Level
-      + ",f8"  // Priority: Leave unchanged
-      + ",05"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
-      + ",04,01" // Format Code: 1
-      + ",05,01" // Access Level: 1
-      + ",07,78,56,34,12"  // Seed: 0x12345678
-
-    app.debug("Setting DST800 Access Level to 1")
+    app.debug("Requesting attitude offsets from device", dst)
+    app.debug(`raw message: ${msg}`)
     app.emit('nmea2000out', msg)
   }
 
-  function enableSpeedPulseCount(dst, interval) {
+  function setAttitudeOffsets(dst, azimuthDeg, pitchDeg, rollDeg) {
     const pgn = 126208
     const prio = 3
     const now = (new Date()).toISOString()
 
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",00"  // Request
-      + ",81,ff,00" // Requested PGN: 65409
-      + "," + uint32le(1000 * interval)  // Transmission interval: immediate/no change
-      + ",00,00"  // Transm. interv. offset: immediate/no change
-      + ",02"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
+    const azimuthUnits = degToOffsetUnits(azimuthDeg)
+    const pitchUnits = degToOffsetUnits(pitchDeg)
+    const rollUnits = degToOffsetUnits(rollDeg)
 
-    app.debug("Setting speed pulse count transmit interval to 2s")
-    app.emit('nmea2000out', msg)
-  }
+    const msg = `${now},${prio},${pgn},00,${dst},00`
+      + ",01"            // Function Code: Command
+      + ",00,ef,01"      // Commanded PGN: 126720
+      + ",f8"            // Priority: leave unchanged
+      + ",06"            // Number of parameter pairs
+      + ",01,87,00"      // Parameter 1: Manufacturer Code = 135 (Airmar)
+      + ",03,04"         // Parameter 3: Industry Code = 4 (Marine Industry)
+      + ",04,20"         // Parameter 4: Proprietary ID = 32 (Attitude Offsets)
+      + ",05," + uint16le(azimuthUnits)  // Parameter 5: Azimuth offset
+      + ",06," + uint16le(pitchUnits)    // Parameter 6: Pitch offset
+      + ",07," + uint16le(rollUnits)     // Parameter 7: Roll offset (verify)
 
-  function requestSTWCalibrationCurve(dst) {
-    const pgn = 126208
-    const prio = 3
-    const now = (new Date()).toISOString()
-
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",00"  // Request
-      + ",00,ef,01" // Requested PGN: 126720
-      + ",ff,ff,ff,ff"  // Transmission interval: immediate/no change
-      + ",ff,ff"  // Transm. interv. offset: immediate/no change
-      + ",03"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
-      + ",04,29"  // Proprietary ID: Calibrate Speed (0x29==41)
-
-    app.debug("Requesting speed calibration information")
-    app.emit('nmea2000out', msg)
-  }
-
-  function resetSTWCalibrationCurve(dst) {
-    const pgn = 126208
-    const prio = 3
-    const now = (new Date()).toISOString()
-
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",01"  // Command
-      + ",00,ef,01" // Requested PGN: 126720
-      + ",f8"  // Priority: Leave unchanged
-      + ",04"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
-      + ",04,29" // Proprietary ID: Calibrate Speed (0x29==41)
-      + ",05,fe" // Number of data points
-
-    app.debug("Resetting STW calibration pairs to factory defaults")
-    app.emit('nmea2000out', msg)
-  }
-
-  function setSTWCalibrationCurve(dst, values) {
-    const data_point_parameters = values.flatMap(
-      (r, idx) => (
-        [
-          {
-            "Parameter": 6 + 2 * idx,
-            "Value": r[0]  // Pulse Frequency (Hz)
-          },
-          {
-            "Parameter": 6 + 2 * idx + 1,
-            "Value": r[1]  // Speed (m/s)
-          },
-        ]
-      )
-    );
-
-    app.debug("Data points:", JSON.stringify(data_point_parameters, null, 2));
-
-    const parameters = [].concat(
-      [
-        {
-          "Parameter": 1,  // Manufacturer Code
-          "Value": 135     // Airmar
-        },
-        {
-          "Parameter": 3,  // Industry Code
-          "Value": 4       // Marine Industry  
-        },
-        {
-          "Parameter": 4,  // Proprietary ID
-          "Value": 41      // Calibrate Speed
-        },
-        {
-          "Parameter": 5,  // Number of pairs of data points to follow
-          "Value": values.length
-        }
-      ],
-      data_point_parameters
-    );
-
-    app.debug("Parameters:", JSON.stringify(parameters, null, 2));
-
-    const cmd_msg = {
-      pgn: 126208,  // NMEA - Command group function
-      dst: dst,
-      prio: 3,
-      fields: {
-        "Function Code": "Command",
-        "PGN": 126720,
-        "Priority": 8,
-        "Number of Parameters": 4 + 2 * values.length,
-        "list": parameters
-      }
-    }
-
-    app.debug("Command message:", JSON.stringify(cmd_msg, null, 2));
-
-    app.debug("Setting STW calibration pairs")
-    const raw_msg = pgnToActisenseSerialFormat(cmd_msg);
-    app.debug("raw message:", raw_msg);
-    app.emit('nmea2000out', raw_msg)
-  }
-
-  function requestTemperatureOffset(dst) {
-    const pgn = 126208
-    const prio = 3
-    const now = (new Date()).toISOString()
-
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",00"  // Request
-      + ",00,ef,01" // Requested PGN: 126720
-      + ",ff,ff,ff,ff"  // Transmission interval: immediate/no change
-      + ",ff,ff"  // Transm. interv. offset: immediate/no change
-      + ",04"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
-      + ",04,2a"  // Proprietary ID: Calibrate Temperature (0x2a==42)
-      + ",05,01"  // Onboard Water Sensor
-
-    app.debug("Requesting temperature offset information")
-    app.emit('nmea2000out', msg)
-  }
-
-  function setTemperatureOffset(dst, offset) {
-    const pgn = 126208
-    const prio = 3
-    const now = (new Date()).toISOString()
-
-    const msg = `${ now },${ prio },${ pgn },00,${ dst },00`
-      + ",01"  // Command
-      + ",00,ef,01" // Commanded PGN: 126720
-      + ",f8"  // Priority: Leave unchanged
-      + ",05"  // number of parameter pairs
-      + ",01,87,00" // Manufacturer Code: Airmar
-      + ",03,04" // Industry Group: Marine Industry
-      + ",04,2a" // Proprietary ID: Calibrate Temperature (0x2a==42)
-      + ",05,01"  // Onboard water sensor
-      + ",07," + uint16le(offset)  // Temperature offset
-
-    app.debug("Setting STW calibration pairs")
+    app.debug(`Setting attitude offsets: azimuth=${azimuthDeg}deg pitch=${pitchDeg}deg roll=${rollDeg}deg`)
+    app.debug(`raw message: ${msg}`)
     app.emit('nmea2000out', msg)
   }
 
   plugin.start = async function (options, restartPlugin) {
-    // Here we put our plugin logic
-    app.debug('DST800 plugin started');
-
-    // provide the schema function access to the configuration object
+    app.debug('200WX calibration plugin started');
     config = options
-
-    app.debug(JSON.stringify(options))
 
     n2kCallback = (msg) => {
       try {
         let fields = msg['fields']
+        if (!fields) return
 
-        //if (msg.pgn == 126720) {
-        //  let msg_str = JSON.stringify(msg, null, 2)
-        //  app.debug(msg_str)
-        //}
-
-        if (msg.pgn == 128267) {
-          // depth is being transmitted continuously, so if requested,
-          // just store the first value we receive
-          if (options.depth_offset.request_value) {
-            app.debug("Reading depth offset")
-            options.depth_offset.value = fields['Offset']
-            options.depth_offset.request_value = false
-            app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-          }
-        }
-        else if (msg.pgn == 65409) {  // Speed Pulse Count
-          const num_pulses = fields['Number of pulses received']
-          const duration = fields['Duration of interval']
-          const pulse_rate = num_pulses / duration
-          app.handleMessage('signalk-dst800-calibration-plugin', {
-            updates: [
-              {
-                values: [
-                  {
-                    path: "navigation.speedSensorPulseRate",
-                    value: pulse_rate
-                  }
-                ]
-              }
-            ]
-          })
-        }
-        else if (msg.pgn == 126208  // Acknowledge Group Function
+        if (msg.pgn == 126208
           && fields['Function Code'] == "Acknowledge"
           && fields['PGN'] == 126720) {
-          let msg_str = JSON.stringify(msg, null, 2)
-          app.debug(`Acknowledge Group Function: ${ msg_str }`)
-        }
-        else if (msg.pgn == 126208  // Acknowledge Group Function
-          && fields['Function Code'] == "Acknowledge"
-          && fields['PGN'] == 65409) {
-          let msg_str = JSON.stringify(msg, null, 2)
-          app.debug(`Acknowledge Group Function: ${ msg_str }`)
-        }
-        else if (msg.pgn == 126208  // Acknowledge Group Function
-          && fields['Function Code'] == "Acknowledge"
-          && fields['PGN'] == 65287) {
-          let msg_str = JSON.stringify(msg, null, 2)
-          app.debug(`Acknowledge Group Function: ${ msg_str }`)
+          app.debug(`Acknowledge Group Function: ${JSON.stringify(msg, null, 2)}`)
         }
         else if (msg.pgn == 126720
-          && fields['Manufacturer Code'] == 'Airmar'
-          && fields['Industry Code'] == 'Marine Industry'
-          && fields['Proprietary ID'] == 'Calibrate Depth') {
-          calibrate_depth_response = JSON.stringify(msg, null, 2);
-          app.debug(`DST800 calibrate_depth_response: ${ calibrate_depth_response }`)
+          && (fields['Manufacturer Code'] == 'Airmar' || fields['Manufacturer Code'] == 135)) {
+          // canboat's PGN dictionary may not have a named decode for
+          // Proprietary ID 32 (Attitude Offsets), since it's a less common
+          // variant than the DST800's speed/depth/temperature PIDs. Log the
+          // raw fields and inspect manually the first few times to confirm
+          // the byte layout - particularly which field is Roll offset.
+          app.debug(`PGN126720 response: ${JSON.stringify(msg, null, 2)}`)
         }
-        else if (msg.pgn == 126720
-          && fields['Manufacturer Code'] == 'Airmar'
-          && fields['Industry Code'] == 'Marine Industry'
-          && fields['Proprietary ID'] == 'Calibrate Speed') {
-          calibrate_speed_response = JSON.stringify(msg, null, 2);
-          app.debug(`DST800 calibrate_speed_response: ${ calibrate_speed_response }`)
-          let freqSTWTuples = getFreqSTWTuples(fields["list"])
-          options.speed_through_water.value = freqSTWTuplesAsString(freqSTWTuples)
-          app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-        }
-        else if (msg.pgn == 126720
-          && fields['Manufacturer Code'] == 'Airmar'
-          && fields['Industry Code'] == 'Marine Industry'
-          && fields['Proprietary ID'] == 'Calibrate Temperature') {
-          calibrate_temperature_response = JSON.stringify(msg, null, 2);
-          app.debug(`DST800 calibrate_temperature_response: ${ calibrate_temperature_response }`)
-        };
       } catch (e) {
         console.error(e)
       }
     }
+
     app.on("N2KAnalyzerOut", n2kCallback)
 
-    if (options.depth_offset && options.depth_offset.set_value) {
-      if (typeof options.instance === 'undefined' || typeof options.depth_offset.value === 'undefined') {
-        console.error("address or depth offset is not defined")
-      } else {
-        setDepthOffset(options.instance, options.depth_offset.value)
-        options.depth_offset.set_value = false
-        app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-      }
-    }
-
-    if (options.speed_pulse_count && options.speed_pulse_count.enable) {
-      enableSpeedPulseCount(options.instance, options.speed_pulse_count.interval)
-    }
-
-    if (options.speed_through_water && options.speed_through_water.request_value) {
+    if (options.attitude_offsets && options.attitude_offsets.request_value) {
       if (typeof options.instance === 'undefined') {
-        console.error("address is not defined")
+        console.error("NMEA 2000 device address is not defined")
       } else {
-        setDST800AccessLevel(options.instance)
-        // sleep for a second to allow the access level request to go through
-        await new Promise(r => setTimeout(r, 1000));
-        requestSTWCalibrationCurve(options.instance)
-        options.speed_through_water.request_value = false
-        // need to save options to update the request_value field change above
-        app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
+        requestAttitudeOffsets(options.instance)
+        options.attitude_offsets.request_value = false
+        app.savePluginOptions(options, () => { app.debug('200WX plugin options saved') });
       }
     }
 
-    if (options.speed_through_water && options.speed_through_water.restore_defaults) {
-      setDST800AccessLevel(options.instance)
-      // sleep for a second to allow the access level request to go through
-      await new Promise(r => setTimeout(r, 1000));
-
-      resetSTWCalibrationCurve(options.instance)
-
-      options.speed_through_water.restore_defaults = false
-      // need to save options to update the restore_defaults field change above
-      app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-    }
-
-    if (options.speed_through_water && options.speed_through_water.set_value) {
-      let values = undefined
-      values = parseSTWCalibrationString(options.speed_through_water.value)
-
-      setDST800AccessLevel(options.instance)
-      // sleep for a second to allow the access level request to go through
-      await new Promise(r => setTimeout(r, 1000));
-
-      setSTWCalibrationCurve(options.instance, values)
-
-      options.speed_through_water.set_value = false
-      // need to save options to update the set_value field change above
-      app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-    }
-
-    if (options.temperature_offset && options.temperature_offset.request_value) {
+    if (options.attitude_offsets && options.attitude_offsets.set_value) {
       if (typeof options.instance === 'undefined') {
-        console.error("address is not defined")
+        console.error("NMEA 2000 device address is not defined")
       } else {
-        setDST800AccessLevel(options.instance)
-        // sleep for a second to allow the access level request to go through
-        await new Promise(r => setTimeout(r, 1000));
-        requestTemperatureOffset(options.instance)
-        options.temperature_offset.request_value = false
-        // need to save options to update the request_value field change above
-        app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
+        setAttitudeOffsets(
+          options.instance,
+          options.attitude_offsets.azimuth_deg || 0,
+          options.attitude_offsets.pitch_deg || 0,
+          options.attitude_offsets.roll_deg || 0
+        )
+        options.attitude_offsets.set_value = false
+        app.savePluginOptions(options, () => { app.debug('200WX plugin options saved') });
       }
     }
-
-    if (options.temperature_offset && options.temperature_offset.set_value) {
-      setDST800AccessLevel(options.instance)
-      // sleep for a second to allow the access level request to go through
-      await new Promise(r => setTimeout(r, 1000));
-
-      setTemperatureOffset(options.instance, options.temperature_offset.value)
-
-      options.temperature_offset.set_value = false
-      // need to save options to update the set_value field change above
-      app.savePluginOptions(options, () => { app.debug('DST 800 plugin options saved') });
-    }
-
   };
 
   plugin.stop = function () {
-    // Here we put logic we need when the plugin stops
-
     if (n2kCallback) {
       app.removeListener("N2KAnalyzerOut", n2kCallback)
       n2kCallback = undefined
     }
-
-    app.debug('DST800 plugin stopped');
+    app.debug('200WX calibration plugin stopped');
   };
 
   plugin.schema = () => ({
-    title: "Airmar DST800 calibration settings",
+    title: "Airmar 200WX / WeatherStation calibration settings",
     type: "object",
-    required: [
-      "instance"
-    ],
+    required: ["instance"],
     properties: {
       instance: {
         title: "NMEA 2000 Device Address",
-        description: "This is the NMEA 2000 address of your transducer.",
+        description: "The NMEA 2000 address of your 200WX WeatherStation (see Signal K's Data Browser or your N2K network list).",
         type: "number"
       },
-      depth_offset: {
-        title: "Depth offset",
+      attitude_offsets: {
+        title: "Attitude offsets",
         type: "object",
-        description: "The transducer offset from the water surface or the keel in meters. Should be a positive number for water surface offset or a negative number for keel offset. This does not reflect the current configured value, it only reflects the last value configured by this plugin. ",
+        description: "Azimuth (heading/wind mounting), pitch, and roll offsets, in degrees. This form does not reflect the currently stored value - use 'Request current offsets' and check the server log to read it back.",
         properties: {
           request_value: {
-            title: 'Request current offset from the device',
-            type: 'boolean',
+            title: "Request current offsets from the device (check server log for the response)",
+            type: "boolean",
             default: false
           },
           set_value: {
-            title: 'Store the offset on the device',
-            type: 'boolean',
+            title: "Store the offsets below on the device",
+            type: "boolean",
             default: false
           },
-          value: {
-            title: 'Offset, in meters',
-            type: 'number'
-          }
-        }
-      },
-      speed_pulse_count: {
-        title: "Speed pulse count",
-        type: "object",
-        description: "Enable reporting of speed pulse counts for STW calibration purposes",
-        properties: {
-          enable: {
-            title: "Enable",
-            type: 'boolean',
-            default: false
-          },
-          interval: {
-            title: "Transmission interval",
-            description: "How often the PGN should be sent, in seconds",
+          azimuth_deg: {
+            title: "Azimuth offset (degrees)",
+            description: "Positive = sensor rotated clockwise (toward starboard) relative to the bow.",
             type: "number",
-            default: 2.0
-          }
-        }
-      },
-      speed_through_water: {
-        title: "Speed through water",
-        type: "object",
-        description: "Piecewise linear calibration curve for STW",
-        properties: {
-          request_value: {
-            title: 'Request the stored calibration curve from the device',
-            type: 'boolean',
-            default: false
+            default: 0
           },
-          restore_defaults: {
-            title: 'Restore the factory default calibration curve',
-            type: 'boolean',
-            default: false
+          pitch_deg: {
+            title: "Pitch offset (degrees)",
+            description: "Positive = sensor tilted forward toward the bow.",
+            type: "number",
+            default: 0
           },
-          set_value: {
-            title: 'Store the calibration curve on the device',
-            type: 'boolean',
-            default: false
-          },
-          value: {
-            title: 'Values',
-            description: 'Enter values as rows of space-delimited pairs of pulse rate and STW, in 1/s and m/s',
-            type: 'string'
-          }
-        }
-      },
-      temperature_offset: {
-        title: "Temperature offset",
-        type: "object",
-        description: "Offset to be added to the sensor temperature reading",
-        properties: {
-          request_value: {
-            title: 'Request the stored offset value from the device',
-            type: 'boolean',
-            default: false
-          },
-          set_value: {
-            title: 'Store the offset value on the device',
-            type: 'boolean',
-            default: false
-          },
-          value: {
-            title: 'Value',
-            description: 'Offset value, in K (or °C)',
-            type: 'string'
+          roll_deg: {
+            title: "Roll offset (degrees)",
+            description: "Positive = sensor tilted toward the port side. Field number unconfirmed - verify with a request/response round trip before trusting this.",
+            type: "number",
+            default: 0
           }
         }
       }
     }
   });
-
-  plugin.uiSchema = {
-    speed_through_water: {
-      value: {
-        "ui:widget": "textarea"
-      }
-    }
-  }
 
   return plugin;
 };
